@@ -167,6 +167,67 @@ class OfficialTest(unittest.TestCase):
         austerity.record_official(november, stale)
         self.assertEqual(austerity.load_official(november, CFG)["used_usd"], 9.0)
 
+    @staticmethod
+    def report(when, sid, used):
+        austerity.record_official(when, {"session_id": sid, "rate_limits": {
+            "spend_limit": {"used_usd": used, "limit_usd": 20}}})
+
+    def used_on_file(self, when):
+        data = austerity.load_official(when, CFG)
+        return data and data["used_usd"]
+
+    def test_idle_session_does_not_carry_last_month_into_new_month(self):
+        october = at(31, 22)
+        self.report(october, "idle", 18.0)
+        self.report(october, "busy", 18.0)
+        november = dt.datetime(2026, 11, 1, 0, 5, tzinfo=TZ)
+        # The idle session repaints its status line with October's numbers.
+        self.report(november, "idle", 18.0)
+        self.assertIsNone(self.used_on_file(november))
+        # The busy session got a fresh response: the new month starts low.
+        later = november.replace(hour=9)
+        self.report(later, "busy", 0.4)
+        self.assertEqual(self.used_on_file(later), 0.4)
+        # The idle session keeps repainting; it still doesn't count.
+        self.report(later.replace(hour=10), "idle", 18.0)
+        self.assertEqual(self.used_on_file(later), 0.4)
+        # Once the idle session works again, its fresh numbers count.
+        self.report(later.replace(hour=11), "idle", 0.9)
+        self.assertEqual(self.used_on_file(later), 0.9)
+
+    def test_late_billing_reset_is_picked_up(self):
+        # The server resets after local midnight (or a response raced the
+        # month change): the new month first sees last month's total.
+        self.report(at(31, 23), "s", 18.0)
+        november = dt.datetime(2026, 11, 1, 0, 30, tzinfo=TZ)
+        self.report(november, "s", 18.2)
+        self.assertEqual(self.used_on_file(november), 18.2)
+        self.report(november.replace(hour=1, minute=30), "s", 0.1)
+        self.assertEqual(self.used_on_file(november), 0.1)
+
+    def test_unknown_session_cannot_lower_spend(self):
+        self.report(at(15, 10), "a", 14.0)
+        self.report(at(15, 11), "new", 9.0)
+        self.assertEqual(self.used_on_file(at(15, 11)), 14.0)
+        # ...but is known from then on.
+        self.report(at(15, 12), "new", 14.5)
+        self.assertEqual(self.used_on_file(at(15, 12)), 14.5)
+
+    def test_idle_repaint_keeps_numbers_alive(self):
+        self.report(at(15, 10), "a", 14.0)
+        self.report(at(16, 9), "a", 14.0)
+        self.assertEqual(self.used_on_file(at(16, 11)), 14.0)
+
+    def test_corrupt_official_file_is_tolerated(self):
+        os.makedirs(os.path.dirname(austerity.OFFICIAL_PATH), exist_ok=True)
+        for content in ('{"sessions": [], "month": "2026-10", "used_usd": 1}',
+                        '{"sessions": {"x": 1, "y": {"used_usd": "a"}}}', '[]'):
+            with open(austerity.OFFICIAL_PATH, "w") as f:
+                f.write(content)
+            austerity.load_official(at(15, 10), CFG)
+            self.report(at(15, 10), "x", 3.0)
+            self.assertEqual(self.used_on_file(at(15, 10)), 3.0)
+
     def test_payload_without_spend_limit_is_ignored(self):
         austerity.record_official(at(15, 10), {"rate_limits": {"five_hour": {"used_percentage": 3}}})
         self.assertFalse(os.path.exists(austerity.OFFICIAL_PATH))

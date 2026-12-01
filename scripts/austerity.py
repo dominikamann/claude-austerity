@@ -348,27 +348,69 @@ def override_active(ledger, now):
 def record_official(now, statusline_input):
     """Remember rate_limits.spend_limit from the status line payload.
 
-    Every session reports the numbers from its own last API response, so an
-    idle session sends stale values. Spend never drops within a month: a lower
-    used_usd than the one on file is outdated and ignored.
+    Every session reports the numbers from its own last API response and keeps
+    repainting them while it is idle, so those can be days old. Austerity
+    remembers each session's last figure: a changed figure means a new API
+    response and always counts, even if it is lower (a new billing period,
+    possibly not in step with local midnight). A repeated figure counts only
+    as a sign of life for what is already on file. Without a session id, or
+    for a session not seen before, spend never drops within a month.
     """
-    limits = (statusline_input or {}).get("rate_limits") or {}
+    payload = statusline_input if isinstance(statusline_input, dict) else {}
+    limits = payload.get("rate_limits") or {}
     spend = limits.get("spend_limit") or {}
     used, limit = spend.get("used_usd"), spend.get("limit_usd")
     if not isinstance(used, (int, float)) or not isinstance(limit, (int, float)) or limit <= 0:
         return
     data = {"month": now.strftime("%Y-%m"), "used_usd": float(used),
             "limit_usd": float(limit), "at": now.timestamp()}
+    session = payload.get("session_id")
     with home_lock():
-        _record_official(now, data)
+        _record_official(now, data, session if isinstance(session, str) and session else None)
 
 
-def _record_official(now, data):
+MAX_SESSIONS = 50
+
+
+def _known_sessions(old):
+    raw = old.get("sessions")
+    if not isinstance(raw, dict):
+        return {}
+    return {sid: v for sid, v in raw.items()
+            if isinstance(v, dict) and isinstance(v.get("used_usd"), (int, float))
+            and isinstance(v.get("at"), (int, float))}
+
+
+def _record_official(now, data, session=None):
     old = read_json(OFFICIAL_PATH, {})
-    if old.get("month") == data["month"] and data["used_usd"] < old.get("used_usd", 0):
+    if not isinstance(old, dict) or not isinstance(old.get("used_usd", 0), (int, float)):
+        old = {}
+    known = _known_sessions(old)
+    sessions = dict(known)
+    fresh = False
+    if session:
+        last = sessions.get(session)
+        if last and last["used_usd"] == data["used_usd"]:
+            # A repaint without a new API response. It only confirms what is
+            # on file; otherwise it is an old figure (e.g. last month's).
+            if (old.get("month"), old.get("used_usd")) != (data["month"], data["used_usd"]):
+                return
+        else:
+            fresh = last is not None
+            sessions[session] = {"used_usd": data["used_usd"], "at": now.timestamp()}
+            if len(sessions) > MAX_SESSIONS:
+                newest = sorted(sessions, key=lambda k: sessions[k]["at"])[-MAX_SESSIONS:]
+                sessions = {k: sessions[k] for k in newest}
+    sessions_changed = sessions != known
+    data["sessions"] = sessions
+
+    lower = old.get("month") == data["month"] and data["used_usd"] < old.get("used_usd", 0)
+    if lower and not fresh:
+        if sessions_changed:
+            write_json(OFFICIAL_PATH, dict(old, sessions=sessions))
         return
     unchanged = all(old.get(k) == data[k] for k in ("month", "used_usd", "limit_usd"))
-    if unchanged and now.timestamp() - old.get("at", 0) < 300:
+    if unchanged and not sessions_changed and now.timestamp() - old.get("at", 0) < 300:
         return
     write_json(OFFICIAL_PATH, data)
 
@@ -377,7 +419,7 @@ def load_official(now, cfg):
     if cfg.get("budget_source") == "config":
         return None
     data = read_json(OFFICIAL_PATH, None)
-    if not data or data.get("month") != now.strftime("%Y-%m"):
+    if not isinstance(data, dict) or data.get("month") != now.strftime("%Y-%m"):
         return None
     if now.timestamp() - data.get("at", 0) > 24 * 3600:
         return None
